@@ -247,6 +247,9 @@ for look in "dark", "light":
         shot(f"{look}-{name}")
 window.reconnect.click()
 assert os.path.exists(gui.AUTOSTART) and window.autostart.isChecked()
+os.environ["STARVPN_EXEC"] = "/home/someone/StarVPN.AppImage"
+gui.set_autostart(True)
+assert 'Exec="/home/someone/StarVPN.AppImage" --tray' in open(gui.AUTOSTART).read()
 window.autostart.click()
 assert not os.path.exists(gui.AUTOSTART) and not window.reconnect.isChecked()
 

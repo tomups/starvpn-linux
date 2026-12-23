@@ -3,6 +3,8 @@
 import importlib.machinery, importlib.util, os, re, signal, string, sys, threading, time
 from functools import partial
 
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "vendor"))  # the .deb and the AppImage bring their own PySide6
 try:
     from PySide6.QtCore import (QByteArray, QDateTime, QEasingCurve, QLocale, QObject, QPointF, QPropertyAnimation,
                                 QRectF, QSize, Qt, QTimer, QUrl, Property, SLOT, Signal, Slot)
@@ -17,7 +19,6 @@ try:
 except ImportError as e:
     sys.exit(f"The StarVPN app needs PySide6 (Arch: pyside6, Debian: python3-pyside6.*): {e}")
 
-HERE = os.path.dirname(os.path.realpath(__file__))
 _loader = importlib.machinery.SourceFileLoader("starvpn", os.path.join(HERE, "starvpn"))
 core = importlib.util.module_from_spec(importlib.util.spec_from_loader("starvpn", _loader))
 _loader.exec_module(core)
@@ -1078,9 +1079,10 @@ def set_autostart(on):
             os.remove(AUTOSTART)
         return
     os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
+    program = os.environ.get("STARVPN_EXEC") or os.path.join(HERE, "starvpn-gui")  # the first in an AppImage
     with open(AUTOSTART, "w") as f:
         f.write(f'[Desktop Entry]\nType=Application\nName=StarVPN\nIcon=starvpn\n'
-                f'Exec="{os.path.join(HERE, "starvpn-gui")}" --tray\n')
+                f'Exec="{program}" --tray\n')
 
 
 def apply_theme():

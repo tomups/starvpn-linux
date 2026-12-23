@@ -6,13 +6,5 @@ data=${XDG_DATA_HOME:-$HOME/.local/share}
 mkdir -p "$HOME/.local/bin" "$data/applications" "$data/icons/hicolor/scalable/apps"
 ln -sf "$here/starvpn" "$here/starvpn-gui" "$HOME/.local/bin/"
 ln -sf "$here/starvpn.svg" "$data/icons/hicolor/scalable/apps/"
-cat > "$data/applications/starvpn.desktop" <<END
-[Desktop Entry]
-Type=Application
-Name=StarVPN
-Comment=Unofficial StarVPN app
-Exec="$here/starvpn-gui"
-Icon=starvpn
-Categories=Network;
-END
+sed "s|^Exec=.*|Exec=\"$here/starvpn-gui\"|" "$here/starvpn.desktop" > "$data/applications/starvpn.desktop"
 echo "Installed. Start StarVPN from your applications menu, or run starvpn-gui."

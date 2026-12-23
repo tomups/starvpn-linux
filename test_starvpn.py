@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Run: python3 test_starvpn.py"""
-import contextlib, importlib.machinery, importlib.util, io, json, os, socket, sys, threading, time
+import base64, contextlib, importlib.machinery, importlib.util, io, json, os, socket, subprocess, sys, threading, time
 
 path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "starvpn")
 loader = importlib.machinery.SourceFileLoader("starvpn", path)
@@ -84,6 +84,13 @@ while thread.is_alive():
     assert time.time() - quiet < 2, "tcp relay outlived its server"
     with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 1) as client:
         client.recv(1)
+
+# "secured" replies are decrypted
+secret = subprocess.run(["openssl", "enc", "-aes-128-cbc", "-K", starvpn.KEY, "-iv", starvpn.IV], check=True,
+                        input=b'{"plan": "free"}', stdout=subprocess.PIPE).stdout
+starvpn.post = lambda *args: {"secured": True, "data": base64.b64encode(secret).decode()}
+starvpn.load_state = lambda: {"hash": "0", "token": "t"}
+assert starvpn.api("/api/clients/info") == {"plan": "free"}
 
 # A relay that is gone, or whose number now belongs to another program, does not count as alive
 starvpn.load_state = lambda: {"relay": relay}

@@ -1,0 +1,7 @@
+This folder holds an unmodified part of PySide6 and Qt (https://pypi.org/project/PySide6-Essentials/), which are used
+under the GNU LGPL version 3: https://www.gnu.org/licenses/lgpl-3.0.html and https://www.gnu.org/licenses/gpl-3.0.html
+
+Their source code is at https://download.qt.io/official_releases/QtForPython/ and
+https://download.qt.io/official_releases/qt/. You may replace the files here with your own build of the same version.
+
+In the AppImage, the libxcb-* and libxkbcommon* files are from Debian 12, under their own MIT-style licences.

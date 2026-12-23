@@ -7,14 +7,27 @@ need root.
 
 ## Install
 
-It needs NetworkManager with its OpenVPN plugin, `openssl`, `ip`, and Python 3.11 or newer with PySide6 (only for the
-app, not for the command):
+Download the file for your distribution from the [latest release](https://github.com/tomups/starvpn-linux/releases/latest)
+and install it from the folder it is in:
 
-    # Arch
-    sudo pacman -S networkmanager-openvpn pyside6 noto-fonts-emoji
-    # Debian 13 (not tested)
-    sudo apt install network-manager-openvpn python3-pyside6.qtwidgets python3-pyside6.qtsvg \
-        python3-pyside6.qtnetwork python3-pyside6.qtdbus fonts-noto-color-emoji
+| Distribution | Install |
+|---|---|
+| Debian 12 or newer, Ubuntu 24.04 or newer, Mint 22 or newer | `sudo apt install ./starvpn_*_amd64.deb` |
+| Fedora | `sudo dnf install ./starvpn-*.noarch.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./starvpn-*.noarch.rpm` |
+| Arch, CachyOS, Manjaro | `sudo pacman -U ./starvpn-*-any.pkg.tar.zst` |
+| Others | `chmod +x StarVPN-*.AppImage`, then start it |
+
+The AppImage has the app only, not the command, and needs NetworkManager with its OpenVPN plugin, `openssl` and `ip` on
+the computer. The `.deb` and the AppImage are for 64-bit PCs (x86-64).
+
+There is no Flatpak: the app works through the computer's own NetworkManager and OpenVPN, which a Flatpak can neither
+include nor reach without giving up its sandbox.
+
+### From source
+
+It needs NetworkManager with its OpenVPN plugin, `openssl`, `ip`, and Python 3.11 or newer with PySide6 (only for the
+app, not for the command). On Arch: `networkmanager-openvpn pyside6 qt6-svg noto-fonts-emoji`. Then:
 
     git clone https://github.com/tomups/starvpn-linux
     ./starvpn-linux/install.sh
@@ -73,6 +86,9 @@ StarVPN offers Linux devices only OpenVPN, not the AmneziaWG and Xray protocols 
 The kill switch and the leak protection are plain routes in NetworkManager connections, so they need no root either.
 
 Tests, which do not touch your network: `./test_starvpn.py` and `./test_gui.py`
+
+`packaging/build.sh 1.0` builds the packages and `packaging/test.sh debian:13` tries them in a container. GitHub does
+both for every change, and releases the result when a tag such as `v1.1` is pushed.
 
 ## Licence
 
