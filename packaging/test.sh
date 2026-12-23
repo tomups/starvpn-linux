@@ -22,8 +22,9 @@ esac
 if [ "$2" = appimage ]; then
     app=/tmp/squashfs-root/usr/share/starvpn python=/tmp/squashfs-root/python/bin/python3
     # Starts for real, without reaching StarVPN; the message is Python's when it cannot verify certificates.
-    more="(cd /tmp; /repo/dist/*.AppImage --appimage-extract > /dev/null)
-        HTTPS_PROXY=http://127.0.0.1:1 QT_QPA_PLATFORM=offscreen timeout 8 dist/*.AppImage --appimage-extract-and-run \
+    more="cp dist/*.AppImage /tmp/app; chmod +x /tmp/app
+        (cd /tmp; ./app --appimage-extract > /dev/null)
+        HTTPS_PROXY=http://127.0.0.1:1 QT_QPA_PLATFORM=offscreen timeout 8 /tmp/app --appimage-extract-and-run \
             > /tmp/log 2>&1 || test \$? = 124
         ! grep -A9 Traceback /tmp/log || exit 1
         $python -c 'import urllib.request; urllib.request.urlopen(\"https://github.com\", timeout=20)'"
