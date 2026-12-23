@@ -75,6 +75,7 @@ class Vpn(QObject):
     notice = Signal(str)
     USER_DISCONNECTED = 2  # NMVpnConnectionStateReason
     RETRY = 5  # seconds, doubled after each failure
+    WATCH = 3  # seconds
 
     def __init__(self, run):
         super().__init__()
@@ -88,6 +89,9 @@ class Vpn(QObject):
         self.retry.timeout.connect(self.step)
         self.recheck = QTimer(self, singleShot=True, interval=500)
         self.recheck.timeout.connect(self.check)
+        self.watch = QTimer(self, interval=int(self.WATCH * 1000))  # NetworkManager does not report a dead server
+        self.watch.timeout.connect(lambda: self.current is None or core.relay_alive() or self.check())
+        self.watch.start()
         QDBusConnection.systemBus().connect(
             "org.freedesktop.NetworkManager", "", "org.freedesktop.NetworkManager.VPN.Connection",
             "VpnStateChanged", self, SLOT("on_vpn_state(uint,uint)"))
@@ -99,7 +103,7 @@ class Vpn(QObject):
 
     @property
     def status(self):
-        if self.busy:
+        if self.busy and self.wanted != self.current:
             return "disconnecting" if self.wanted is None else "connecting"
         if self.current is not None:
             return "connected"
@@ -159,11 +163,14 @@ class Vpn(QObject):
             self.error = error
 
     def dial(self, kill):
-        location, offline = self.wanted, self.blocking and self.current is None
+        location, down = self.wanted, self.current is None
+        offline = down and self.blocking
         protos = PROTOCOLS[setting("protocol", "auto")][2]
 
         def work():
             ok, error = False, ""
+            if down:
+                core.drop_tunnel()  # a dead one would swallow the requests below
             try:
                 if not offline:
                     self.servers = (location, core.find_servers(location, protos))
@@ -207,16 +214,20 @@ class Vpn(QObject):
         if self.busy:
             self.recheck.start()
         else:
-            self.run(lambda: (core.is_up(), core.is_blocking(), core.load_state().get("session")), self.checked)
+            self.run(self.look, self.checked)
+
+    @staticmethod
+    def look():
+        return core.is_active(), core.relay_alive(), core.is_blocking(), core.load_state().get("session")
 
     def checked(self, result, error):
         if self.busy or error:
             self.recheck.start()
             return
-        up, self.blocking, session = result
+        active, alive, self.blocking, session = result
         if self.wanted is None and self.blocking:  # "starvpn connect --kill-switch"
             save_setting("kill_switch", True)
-        if up:
+        if active and alive:
             if self.wanted is not None or self.current is None:
                 self.current = self.wanted = (session or {}).get("location") or OPTIMAL
             self.since, self.was_up, self.error = (session or {}).get("since", time.time()), True, ""
@@ -229,16 +240,17 @@ class Vpn(QObject):
                 self.notice.emit("The VPN dropped. " + ("Internet is blocked while it reconnects." if self.blocking
                                                         else "Reconnecting…"))
                 self.try_later("The connection dropped")
-        elif self.blocking and self.wanted is None:  # left over from before this app started
-            self.wanted, self.was_up = (session or {}).get("location") or OPTIMAL, True
+        elif session and (active or self.blocking) and self.wanted is None:  # broke before this app started
+            self.wanted, self.was_up = session.get("location") or OPTIMAL, True
         self.step()
 
     def start(self):
         def ready(result, error):
             self.checked(result, error)
-            if result and result[2] and self.wanted is None and setting("reconnect"):
-                self.turn_on(result[2].get("location") or OPTIMAL)
-        self.run(lambda: (core.is_up(), core.is_blocking(), core.load_state().get("session")), ready)
+            session = result and result[3]
+            if session and self.wanted is None and setting("reconnect"):
+                self.turn_on(session.get("location") or OPTIMAL)
+        self.run(self.look, ready)
 
 
 # --- Drawing ---

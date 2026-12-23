@@ -29,7 +29,8 @@ protocol, kill switch, theme and starting at login. Closing the window leaves it
 What it does differently:
 
 - **Kill switch** that is already in place while connected and stays on during reconnects.
-- **Reconnects** by itself when the VPN drops, and keeps trying until you turn it off.
+- **Reconnects** by itself when the VPN drops, and keeps trying until you turn it off. A server that goes silent counts
+  as a drop after about a minute.
 - **Auto protocol** tries UDP, then TCP.
 - Shows recent locations and the data used on the free plan, and the tray menu can connect and change location.
 - Notices a connection made or ended by the command below.
@@ -46,7 +47,7 @@ It cannot delete your StarVPN account or buy a plan; that is on their site.
     starvpn status
     starvpn disconnect
 
-By itself the command does not reconnect; the app does.
+The command does not reconnect by itself; the app does. If the server goes silent, run `connect` again.
 
 ## Good to know
 
@@ -72,3 +73,7 @@ StarVPN offers Linux devices only OpenVPN, not the AmneziaWG and Xray protocols 
 The kill switch and the leak protection are plain routes in NetworkManager connections, so they need no root either.
 
 Tests, which do not touch your network: `./test_starvpn.py` and `./test_gui.py`
+
+## Licence
+
+[MIT](LICENSE). This project is not affiliated with StarVPN.

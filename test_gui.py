@@ -14,7 +14,7 @@ core = gui.core
 
 
 class World:
-    up = blocking = linked = premium = False
+    up = alive = blocking = linked = premium = False
     fail = 0  # how many of the next dials fail
     dials, calls = [], []
     hang = None  # an Event that holds the next dial, until "nmcli connection delete" sets it
@@ -22,7 +22,7 @@ class World:
 
 def api(path, **body):
     World.calls.append(path)
-    if World.blocking and not World.up:
+    if World.blocking and not World.up or World.up and not World.alive:
         raise core.Error("Could not reach StarVPN")
     if path == "/api/clients/link":
         return {}
@@ -57,7 +57,7 @@ def dial(server, addr, proto):
     if World.fail:
         World.fail -= 1
         return "no reply"
-    World.up = True
+    World.up = World.alive = True
 
 
 def nmcli(*args, **kw):
@@ -67,9 +67,10 @@ def nmcli(*args, **kw):
 
 core.api, core.dial, core.nmcli = api, dial, nmcli
 core.drop_tunnel = lambda: setattr(World, "up", False)
-core.is_up, core.is_blocking = lambda: World.up, lambda: World.blocking
+core.is_active, core.relay_alive = lambda: World.up, lambda: World.up and World.alive
+core.is_blocking = lambda: World.blocking
 core.set_kill_switch = lambda on: setattr(World, "blocking", on)
-gui.Vpn.RETRY = .5
+gui.Vpn.RETRY, gui.Vpn.WATCH = .5, .1
 
 app = gui.QApplication([])
 app.setStyle("Fusion")
@@ -191,10 +192,17 @@ vpn.step()
 until(lambda: not vpn.busy, "kill switch stuck")
 assert World.up and not World.blocking
 
+# The server dies, which NetworkManager does not notice: the app does, and clears the dead tunnel to redial
+World.dials.clear()
+World.alive = False
+until(lambda: World.dials, "dead server not noticed")
+status("connected")
+assert World.alive and vpn.wanted == "us-nyc" and len(notices) == 2
+
 # Turned off from outside the app: stays off
 drop(vpn.USER_DISCONNECTED)
 status("disconnected")
-assert vpn.wanted is None and len(notices) == 1
+assert vpn.wanted is None and len(notices) == 2
 
 # Turned on from outside: the app follows, and keeps the kill switch it finds
 core.connect("fr", core.find_servers("fr", ["udp"]), kill_switch=True, progress=notices.append)
@@ -203,6 +211,15 @@ status("connected")
 assert vpn.wanted == "fr" and World.blocking and gui.setting("kill_switch")
 core.disconnect()
 vpn.on_vpn_state(7, 2)
+status("disconnected")
+
+# Started while a tunnel from before is dead: picks it up
+core.connect("fr", core.find_servers("fr", ["udp"]), progress=notices.append)
+World.alive = False
+vpn.start()
+status("connected")
+assert vpn.wanted == "fr" and World.alive
+window.toggle()
 status("disconnected")
 
 # Search and cities

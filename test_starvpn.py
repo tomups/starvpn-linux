@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Run: python3 test_starvpn.py"""
-import importlib.machinery, importlib.util, os, socket, threading
+import contextlib, importlib.machinery, importlib.util, io, json, os, socket, sys, threading, time
 
 path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "starvpn")
 loader = importlib.machinery.SourceFileLoader("starvpn", path)
@@ -39,10 +39,55 @@ assert got == [b"abc", b"", b"de"] and not buf
 # Through the relay loop: what OpenVPN sends arrives scrambled, and the reply comes back clear.
 vpn, local = socket.socketpair()
 remote, server = socket.socketpair()
-threading.Thread(target=starvpn.pump, args=(local, remote, enc, dec, True), daemon=True).start()
+threading.Thread(target=starvpn.pump, args=(local, remote, enc, dec, True, time.monotonic() + 5), daemon=True).start()
 vpn.sendall(b"\x00\x05hello")
 assert server.recv(100) == b"\x00\x05" + enc(b"hello")
 server.sendall(b"\x00\x05" + enc(b"world"))
 assert vpn.recv(100) == b"\x00\x05world"
+
+# A server that goes silent ends the relay, however much OpenVPN keeps trying. One that talks does not.
+starvpn.SILENCE = .4
+
+
+def start_relay(proto, port):
+    sys.stdin = io.StringIO(json.dumps({"secret": KEY.decode(), "proto": proto, "addr": "127.0.0.1", "port": port}))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        thread = threading.Thread(target=starvpn.relay, daemon=True)
+        thread.start()
+        while not out.getvalue():
+            time.sleep(.01)
+    return thread, int(out.getvalue())
+
+
+server, client = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+server.bind(("127.0.0.1", 0))
+thread, port = start_relay("udp", server.getsockname()[1])
+for i in range(20):
+    client.sendto(b"ping", ("127.0.0.1", port))
+    data, addr = server.recvfrom(100)
+    server.sendto(data, addr)
+    time.sleep(.05)
+assert thread.is_alive()
+quiet = time.time()
+while thread.is_alive():
+    assert time.time() - quiet < 2, "udp relay outlived its server"
+    client.sendto(b"ping", ("127.0.0.1", port))
+    time.sleep(.05)
+assert time.time() - quiet > .3
+
+server = socket.create_server(("127.0.0.1", 0))
+threading.Thread(target=lambda: [server.accept()[0].close() for _ in range(1000)], daemon=True).start()
+thread, port = start_relay("tcp", server.getsockname()[1])
+quiet = time.time()
+while thread.is_alive():
+    assert time.time() - quiet < 2, "tcp relay outlived its server"
+    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), 1) as client:
+        client.recv(1)
+
+# A relay that is gone, or whose number now belongs to another program, does not count as alive
+starvpn.load_state = lambda: {"relay": relay}
+for relay in None, os.getpid(), 2**22 + 1:
+    assert not starvpn.relay_alive()
 
 print("ok")

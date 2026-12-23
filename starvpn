@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 """Unofficial StarVPN client for Linux, on top of NetworkManager and OpenVPN."""
-import argparse, base64, json, os, platform, re, select, socket, subprocess, sys, tempfile, threading, time
+import argparse, base64, json, os, platform, re, select, signal, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.request, uuid
 
 STATE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "starvpn", "state.json")
@@ -10,7 +10,7 @@ HOSTS = ["https://d3lgjbuk6x0p0h.cloudfront.net", "https://dtx4dg9xltpx0.cloudfr
          "https://yym59edjag.execute-api.eu-west-1.amazonaws.com"]
 KEY, IV = "d6c95cb45a3fe39609441687c54d555d", b"acIPC14TnUzed2Fr".hex()
 CON, BLOCK = "starvpn", "starvpn-killswitch"  # NetworkManager connections
-IDLE = 120  # the server pings every 30 s and OpenVPN gives up after 90 s, so a quiet relay is an unused one
+SILENCE = 70  # seconds; the server pings every 30, so by then it or the network is gone
 
 
 class Error(Exception):
@@ -108,51 +108,72 @@ def frames(buf):
         del buf[:end]
 
 
-def pump(local, remote, enc, dec, tcp):
+def pump(local, remote, enc, dec, tcp, until):
+    """Pass packets until a side closes or the server goes silent. Returns the time to stop waiting for it."""
     peer, bufs = None, {local: bytearray(), remote: bytearray()}
-    while ready := select.select([local, remote], [], [], IDLE)[0]:
-        for src in ready:
+    while (left := until - time.monotonic()) > 0:
+        for src in select.select([local, remote], [], [], left)[0]:
             dst, convert = (remote, enc) if src is local else (local, dec)
             if tcp:
-                data = src.recv(65536)
-                if not data:
-                    return
-                bufs[src] += data
-                dst.sendall(b"".join(len(p).to_bytes(2) + convert(p) for p in frames(bufs[src])))
+                try:
+                    if not (data := src.recv(65536)):
+                        return until
+                    bufs[src] += data
+                    dst.sendall(b"".join(len(p).to_bytes(2) + convert(p) for p in frames(bufs[src])))
+                except OSError:
+                    return until
+                if src is remote:
+                    until = time.monotonic() + SILENCE
                 continue
             try:
                 if src is local:
                     data, peer = local.recvfrom(65536)
                     remote.send(enc(data))
                 else:
-                    local.sendto(dec(remote.recv(65536)), peer)
+                    data = remote.recv(65536)
+                    until = time.monotonic() + SILENCE
+                    local.sendto(dec(data), peer)
             except OSError:
                 pass  # like any lost datagram; OpenVPN resends
+    return until
 
 
 def relay():
+    """Ends when the server goes silent, because OpenVPN would retry a dead one forever without telling anyone."""
     cfg = json.loads(sys.stdin.readline())
     enc, dec = scrambler(cfg["secret"].encode())
     tcp = cfg["proto"] == "tcp"
     kind = socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
     listener = socket.socket(socket.AF_INET, kind)
     listener.bind(("127.0.0.1", 0))
-    listener.settimeout(IDLE)
     if tcp:
         listener.listen()
     print(listener.getsockname()[1], flush=True)
-    while True:
-        local = listener.accept()[0] if tcp else listener
+    until = time.monotonic() + SILENCE
+    while (left := until - time.monotonic()) > 0:
+        listener.settimeout(left)
+        try:
+            local = listener.accept()[0] if tcp else listener
+        except TimeoutError:
+            return
         with socket.socket(socket.AF_INET, kind) as remote:
             remote.settimeout(15)
             try:
                 remote.connect((cfg["addr"], cfg["port"]))
-                pump(local, remote, enc, dec, tcp)
+                until = pump(local, remote, enc, dec, tcp, until)
             except OSError:
                 pass  # OpenVPN sees the closed connection and retries
+        local.close()
         if not tcp:
             return
-        local.close()
+
+
+def relay_alive():
+    try:
+        with open(f"/proc/{load_state().get('relay')}/cmdline", "rb") as f:
+            return b"_relay" in f.read()  # the number may belong to another program by now
+    except OSError:
+        return False
 
 
 # --- NetworkManager ---
@@ -162,8 +183,13 @@ def nmcli(*args, **kw):
     return subprocess.run(["nmcli", *args], capture_output=True, text=True, env=env, **kw)
 
 
-def is_up():
+def is_active():
+    """Whether the tunnel is in place, which it also is when the server is long gone."""
     return nmcli("-g", "GENERAL.STATE", "connection", "show", CON).stdout.strip() == "activated"
+
+
+def is_up():
+    return relay_alive() and is_active()
 
 
 def is_blocking():
@@ -195,13 +221,15 @@ def set_kill_switch(on):
 def drop_tunnel():
     nmcli("connection", "down", CON)  # unlike delete, waits until the routes are back to normal
     nmcli("connection", "delete", CON)
+    if relay_alive():
+        os.kill(load_state()["relay"], signal.SIGTERM)
     if route := load_state().get("route"):
         nmcli("device", "modify", route[0], "-ipv4.routes", route[1])
-        update_state(route=None)
+    update_state(route=None, relay=None)
 
 
 def disconnect():
-    was_on = is_up() or is_blocking()
+    was_on = is_active() or is_blocking()
     update_state(session=None)  # first, so that the app does not take this for a dropped connection
     drop_tunnel()
     set_kill_switch(False)
@@ -235,6 +263,7 @@ def dial(server, addr, proto):
     proc.stdin.write(json.dumps(cfg) + "\n")
     proc.stdin.close()
     port = int(proc.stdout.readline())
+    update_state(relay=proc.pid)
     profile = re.sub(r"(?m)^remote .*$", f"remote 127.0.0.1 {port} {proto}", server["config"]["profile"])
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, CON + ".ovpn")
@@ -242,7 +271,6 @@ def dial(server, addr, proto):
             f.write(profile)
         r = nmcli("connection", "import", "--temporary", "type", "openvpn", "file", path)
     if r.returncode:
-        proc.terminate()
         drop_tunnel()
         return r.stderr.strip()
     # Through stdin, because arguments are visible to every user of the machine.
@@ -266,7 +294,6 @@ quit
         if r.returncode == 0:
             return None
     drop_tunnel()
-    proc.terminate()
     return (r.stderr or r.stdout).strip()
 
 
@@ -303,12 +330,13 @@ def connect(location, candidates, kill_switch=False, progress=print, cancelled=l
             drop_tunnel()
             return False
         if not error:
+            update_state(session={"location": location, "since": time.time(), "server": addr, "proto": proto})
             try:
                 set_kill_switch(kill_switch)
             except Error:
+                update_state(session=None)
                 drop_tunnel()
                 raise
-            update_state(session={"location": location, "since": time.time(), "server": addr, "proto": proto})
             return True
     raise Error(f"Could not connect: {error}")
 
