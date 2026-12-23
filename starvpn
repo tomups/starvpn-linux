@@ -1,6 +1,6 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Unofficial StarVPN client for Linux, on top of NetworkManager and OpenVPN."""
-import argparse, base64, json, os, platform, re, select, socket, subprocess, sys, tempfile, time
+import argparse, base64, json, os, platform, re, select, socket, subprocess, sys, tempfile, threading, time
 import urllib.error, urllib.request, uuid
 
 STATE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "starvpn", "state.json")
@@ -9,18 +9,27 @@ HOSTS = ["https://d3lgjbuk6x0p0h.cloudfront.net", "https://dtx4dg9xltpx0.cloudfr
          "https://9wm820efu8.execute-api.ap-south-1.amazonaws.com",
          "https://yym59edjag.execute-api.eu-west-1.amazonaws.com"]
 KEY, IV = "d6c95cb45a3fe39609441687c54d555d", b"acIPC14TnUzed2Fr".hex()
-CON = "starvpn"
+CON, BLOCK = "starvpn", "starvpn-killswitch"  # NetworkManager connections
 IDLE = 120  # the server pings every 30 s and OpenVPN gives up after 90 s, so a quiet relay is an unused one
 
 
-# --- API ---
+class Error(Exception):
+    """Something to tell the user."""
+
+
+# --- State ---
+
+STATE_LOCK, AUTH_LOCK = threading.RLock(), threading.Lock()
+
 
 def load_state():
-    try:
-        with open(STATE) as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {"hash": uuid.uuid4().hex}
+    with STATE_LOCK:
+        try:
+            with open(STATE) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            save_state({"hash": uuid.uuid4().hex})
+            return load_state()
 
 
 def save_state(state):
@@ -29,6 +38,14 @@ def save_state(state):
         json.dump(state, f)
     os.replace(STATE + ".new", STATE)
 
+
+def update_state(**changes):
+    """Set keys, or remove the ones given as None."""
+    with STATE_LOCK:
+        save_state({k: v for k, v in (load_state() | changes).items() if v is not None})
+
+
+# --- API ---
 
 def post(path, body, token=None):
     headers = {"Content-Type": "application/json", "User-Agent": "starvpn-linux"}
@@ -43,25 +60,26 @@ def post(path, body, token=None):
             raise
         except OSError as e:
             error = e
-    sys.exit(f"Could not reach StarVPN: {error}")
+    raise Error(f"Could not reach StarVPN: {error}")
 
 
 def api(path, **body):
-    state = load_state()
-    body |= {"client_os": "Linux", "client_os_version": platform.release().split("-")[0], "client_hash": state["hash"],
-             "client_version": "26.23.0", "client_build": "5071", "client_app_id": "com.peach.app"}
+    body |= {"client_os": "Linux", "client_os_version": platform.release().split("-")[0],
+             "client_hash": load_state()["hash"], "client_version": "26.23.0", "client_build": "5071",
+             "client_app_id": "com.peach.app"}
     for retry in (True, False):
         try:
-            if "token" not in state:
-                state["token"] = post("/api/auth", body)["token"]
-                save_state(state)
-            reply = post(path, body, state["token"])
+            with AUTH_LOCK:  # calls made at the same time register the device only once
+                if not (token := load_state().get("token")):
+                    token = post("/api/auth", body)["token"]
+                    update_state(token=token)
+            reply = post(path, body, token)
             break
         except urllib.error.HTTPError as e:
             if e.code == 401 and retry:
-                state.pop("token", None)
+                update_state(token=None)
                 continue
-            sys.exit(f"StarVPN refused {path}: {e.code} {e.read().decode(errors='replace')[:200]}")
+            raise Error(f"StarVPN refused {path}: {e.code} {e.read().decode(errors='replace')[:200]}")
     if isinstance(reply, dict) and reply.get("secured"):
         reply = json.loads(subprocess.run(["openssl", "enc", "-d", "-aes-128-cbc", "-K", KEY, "-iv", IV], check=True,
                                           input=base64.b64decode(reply["data"]), stdout=subprocess.PIPE).stdout)
@@ -140,23 +158,54 @@ def relay():
 # --- NetworkManager ---
 
 def nmcli(*args, **kw):
-    # C locale, because the output is checked below
-    return subprocess.run(["nmcli", *args], capture_output=True, text=True, env=os.environ | {"LC_ALL": "C.UTF-8"}, **kw)
+    env = os.environ | {"LC_ALL": "C.UTF-8"}  # because the output is checked below
+    return subprocess.run(["nmcli", *args], capture_output=True, text=True, env=env, **kw)
 
 
 def is_up():
     return nmcli("-g", "GENERAL.STATE", "connection", "show", CON).stdout.strip() == "activated"
 
 
-def disconnect():
-    was_up = is_up()
+def is_blocking():
+    return nmcli("-g", "GENERAL.STATE", "connection", "show", BLOCK).stdout.strip() == "activated"
+
+
+def set_kill_switch(on):
+    """Block the internet whenever the tunnel is not there, except for the local network and the VPN server.
+
+    Works by routes: these lose to the tunnel's (metric 50) and beat any default route. In halves, because
+    NetworkManager ranks a default route last when its device has no internet.
+    """
+    if on == is_blocking():
+        return
+    nmcli("connection", "delete", BLOCK)
+    if on:
+        halves = "0.0.0.0/1 55 type=unreachable, 128.0.0.0/1 55 type=unreachable"
+        halves6 = "::/1 55 type=unreachable, 8000::/1 55 type=unreachable"
+        nmcli("connection", "add", "save", "no", "type", "dummy", "ifname", "starvpn-ks", "con-name", BLOCK,
+              "autoconnect", "no", "ipv4.method", "manual", "ipv4.addresses", "10.255.255.254/32",
+              "ipv4.routes", halves, "ipv6.method", "manual", "ipv6.addresses", "fd53:7461:7276::3/128",
+              "ipv6.routes", halves6)
+        r = nmcli("--wait", "10", "connection", "up", BLOCK)
+        if r.returncode:
+            nmcli("connection", "delete", BLOCK)
+            raise Error(f"Could not turn on the kill switch: {r.stderr.strip()}")
+
+
+def drop_tunnel():
     nmcli("connection", "down", CON)  # unlike delete, waits until the routes are back to normal
     nmcli("connection", "delete", CON)
-    state = load_state()
-    if route := state.pop("route", None):
+    if route := load_state().get("route"):
         nmcli("device", "modify", route[0], "-ipv4.routes", route[1])
-        save_state(state)
-    return was_up
+        update_state(route=None)
+
+
+def disconnect():
+    was_on = is_up() or is_blocking()
+    update_state(session=None)  # first, so that the app does not take this for a dropped connection
+    drop_tunnel()
+    set_kill_switch(False)
+    return was_on
 
 
 def keep_outside_tunnel(addr):
@@ -164,12 +213,14 @@ def keep_outside_tunnel(addr):
 
     Not SO_BINDTODEVICE: it cuts the relay off where a local proxy such as AdGuard redirects outgoing traffic.
     """
-    r = subprocess.run(["ip", "-j", "route", "get", addr], capture_output=True, text=True)
-    if r.returncode:
-        return r.stderr.strip()
-    via = json.loads(r.stdout)[0]
+    # Not "ip route get", which answers "unreachable" while the kill switch is blocking.
+    routes = json.loads(subprocess.run(["ip", "-j", "route", "show", "default"], capture_output=True).stdout or "[]")
+    routes = [r for r in routes if r.get("type") != "unreachable"]
+    if not routes:
+        return "No network connection"
+    via = min(routes, key=lambda r: r.get("metric", 0))
     route = [via["dev"], f"{addr}/32 {via.get('gateway', '')}".strip()]
-    save_state(load_state() | {"route": route})
+    update_state(route=route)
     r = nmcli("device", "modify", route[0], "+ipv4.routes", route[1])
     return r.stderr.strip() if r.returncode else None
 
@@ -192,7 +243,7 @@ def dial(server, addr, proto):
         r = nmcli("connection", "import", "--temporary", "type", "openvpn", "file", path)
     if r.returncode:
         proc.terminate()
-        disconnect()
+        drop_tunnel()
         return r.stderr.strip()
     # Through stdin, because arguments are visible to every user of the machine.
     # The servers have no IPv6, so it is made unreachable rather than left to leak around the tunnel.
@@ -203,6 +254,7 @@ username = {server["uname"]}, password-flags = 0, remote-cert-tls = server, \
 data-ciphers = AES-256-GCM:AES-128-GCM:AES-128-CBC, data-ciphers-fallback = AES-128-CBC
 set vpn.secrets password = {server["passwd"]}
 set ipv4.dns-priority -50
+set ipv4.routes 0.0.0.0/1 50, 128.0.0.0/1 50
 set ipv6.method manual
 set ipv6.addresses fd53:7461:7276::2/128
 set ipv6.routes ::/1 type=unreachable, 8000::/1 type=unreachable
@@ -213,9 +265,52 @@ quit
         r = nmcli("--wait", str(server.get("timeout") or 30), "connection", "up", CON)
         if r.returncode == 0:
             return None
-    disconnect()
+    drop_tunnel()
     proc.terminate()
     return (r.stderr or r.stdout).strip()
+
+
+def find_servers(location, protos):
+    """Everything to try for a location, best first, as (proto, server, address)."""
+    codes = [loc["code"] for loc in api("/api/configurations/app")["locations"]]
+    location = location or codes[0]
+    if location not in codes:
+        raise Error(f"Unknown location '{location}'. See: starvpn locations")
+    if location != codes[0] and not is_premium(api("/api/clients/info")):
+        raise Error("The free plan only includes the optimal location. Sign in to use the others.")
+    found = []
+    for proto in protos:
+        try:
+            servers = api("/api/configurations/vpn", location=location, protocol="ovpn_" + proto)["servers"]
+        except Error:
+            if proto == protos[-1] and not found:
+                raise
+            continue
+        found += [(proto, server, addr) for server in servers for addr in server["addresses"]]
+    return found
+
+
+def connect(location, candidates, kill_switch=False, progress=print, cancelled=lambda: False):
+    """Dial until one answers. Returns False if cancelled."""
+    drop_tunnel()
+    error = "no servers available"
+    for i, (proto, server, addr) in enumerate(candidates):
+        if cancelled():
+            return False
+        progress(f"Trying server {i + 1} of {len(candidates)} ({proto.upper()})…")
+        error = dial(server, addr, proto)
+        if cancelled():
+            drop_tunnel()
+            return False
+        if not error:
+            try:
+                set_kill_switch(kill_switch)
+            except Error:
+                drop_tunnel()
+                raise
+            update_state(session={"location": location, "since": time.time(), "server": addr, "proto": proto})
+            return True
+    raise Error(f"Could not connect: {error}")
 
 
 # --- Commands ---
@@ -238,7 +333,8 @@ def cmd_logout(args):
 
 def cmd_status(args):
     info = api("/api/clients/info")
-    print("VPN:    ", "connected" if is_up() else "disconnected")
+    print("VPN:    ", "connected" if is_up() else "disconnected",
+          "(kill switch on)" if is_blocking() else "")
     print("IP:     ", info["ip"])
     print("Account:", info["email"] if info["linked"] else "not logged in")
     expires = (info.get("plan") or {}).get("expiration_time")
@@ -255,24 +351,8 @@ def cmd_locations(args):
 
 
 def cmd_connect(args):
-    codes = [loc["code"] for loc in api("/api/configurations/app")["locations"]]
-    location = args.location or codes[0]
-    if location not in codes:
-        sys.exit(f"Unknown location '{location}'. See: starvpn locations")
-    if location != codes[0] and not is_premium(api("/api/clients/info")):
-        sys.exit(f"Only '{codes[0]}' is available on the free plan. Log in first: starvpn login EMAIL")
-    proto = "tcp" if args.tcp else "udp"
-    servers = api("/api/configurations/vpn", location=location, protocol="ovpn_" + proto)["servers"]
-    disconnect()
-    for server in servers:
-        for addr in server["addresses"]:
-            print(f"Connecting to {location} ({addr}, {proto})...", flush=True)
-            error = dial(server, addr, proto)
-            if not error:
-                print("Connected")
-                return
-            print(" ", error, file=sys.stderr)
-    sys.exit("Could not connect" + ("" if args.tcp else ". If this network blocks UDP, try --tcp"))
+    connect(args.location, find_servers(args.location, ["tcp"] if args.tcp else ["udp", "tcp"]), args.kill_switch)
+    print("Connected")
 
 
 def cmd_disconnect(args):
@@ -293,9 +373,13 @@ def main():
             p.add_argument("email")
         if func is cmd_connect:
             p.add_argument("location", nargs="?", help="code from 'starvpn locations' (default: optimal)")
-            p.add_argument("--tcp", action="store_true", help="use TCP port 443, for networks that block UDP")
+            p.add_argument("--tcp", action="store_true", help="use only TCP (default: UDP, then TCP)")
+            p.add_argument("--kill-switch", action="store_true", help="block the internet if the VPN drops")
     args = parser.parse_args()
-    args.func(args)
+    try:
+        args.func(args)
+    except Error as e:
+        sys.exit(str(e))
 
 
 if __name__ == "__main__":

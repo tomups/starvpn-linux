@@ -1,31 +1,58 @@
-# starvpn
+# StarVPN for Linux
 
-Unofficial StarVPN client for Linux. One Python file, no Python packages, no root.
+An unofficial [StarVPN](https://starvpnapp.com) app for Linux, with a window, a tray icon and a command. It does not
+need root.
 
-Needs NetworkManager with its OpenVPN plugin, `openssl`, `ip` and Python 3.11+:
+![The app connected, choosing a location, and its settings](screenshot.png)
 
-    sudo pacman -S networkmanager-openvpn          # Arch
-    sudo apt install network-manager-openvpn       # Debian, Ubuntu
+## Install
 
-Install:
+It needs NetworkManager with its OpenVPN plugin, `openssl`, `ip`, and Python 3.11 or newer with PySide6 (only for the
+app, not for the command):
 
-    ln -s "$PWD/starvpn" ~/.local/bin/starvpn
+    # Arch
+    sudo pacman -S networkmanager-openvpn pyside6 noto-fonts-emoji
+    # Debian 13 (not tested)
+    sudo apt install network-manager-openvpn python3-pyside6.qtwidgets python3-pyside6.qtsvg \
+        python3-pyside6.qtnetwork python3-pyside6.qtdbus fonts-noto-color-emoji
 
-Use:
+    git clone https://github.com/tomups/starvpn-linux
+    ./starvpn-linux/install.sh
+
+The installer only adds links for your user, so keep the folder. Update with `git pull`.
+
+## The app
+
+It works like StarVPN's own: a switch, a location list with search, sign-in with an emailed code, and settings for
+protocol, kill switch, theme and starting at login. Closing the window leaves it in the tray; Quit turns the VPN off.
+
+What it does differently:
+
+- **Kill switch** that is already in place while connected and stays on during reconnects.
+- **Reconnects** by itself when the VPN drops, and keeps trying until you turn it off.
+- **Auto protocol** tries UDP, then TCP.
+- Shows recent locations and the data used on the free plan, and the tray menu can connect and change location.
+- Notices a connection made or ended by the command below.
+
+It cannot delete your StarVPN account or buy a plan; that is on their site.
+
+## The command
 
     starvpn login you@example.com    # StarVPN emails you a code
     starvpn locations
-    starvpn connect us-ny            # no location = optimal
-    starvpn connect us-ny --tcp      # for networks that block UDP
+    starvpn connect us               # no location = optimal, which is all the free plan has
+    starvpn connect --kill-switch
+    starvpn connect --tcp            # skip UDP
     starvpn status
     starvpn disconnect
 
-The connection also shows up in NetworkManager applets as `starvpn`.
+By itself the command does not reconnect; the app does.
 
 ## Good to know
 
-- There is no kill switch. If the VPN drops, traffic goes out over the normal connection.
-- It does not reconnect by itself, for example after suspend or changing Wi-Fi. Run `connect` again.
+- The connection also shows up in NetworkManager applets as `starvpn`.
+- With the kill switch on, only your local network and the VPN server are reachable while the VPN is down. If the app
+  is not there to turn it off, `starvpn disconnect` does it, and so does a restart.
 - IPv6 is unreachable while connected. StarVPN's servers are IPv4 only, so it would leak otherwise.
 - The device ID and login token are in `~/.config/starvpn/state.json`. Keep that file private.
 
@@ -42,4 +69,6 @@ Worked out from the official Windows client, version 26.23.0.
 
 StarVPN offers Linux devices only OpenVPN, not the AmneziaWG and Xray protocols its other apps have.
 
-Test: `python3 test_starvpn.py`
+The kill switch and the leak protection are plain routes in NetworkManager connections, so they need no root either.
+
+Tests, which do not touch your network: `./test_starvpn.py` and `./test_gui.py`

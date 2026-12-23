@@ -1,3 +1,4 @@
+#!/usr/bin/python3
 """Run: python3 test_starvpn.py"""
 import importlib.machinery, importlib.util, os, socket, threading
 
