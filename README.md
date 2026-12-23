@@ -1,4 +1,4 @@
-# StarVPN for Linux
+# Unofficial StarVPN Client for Linux
 
 An unofficial [StarVPN](https://starvpnapp.com) app for Linux, with a window, a tray icon and a command. It does not
 need root.

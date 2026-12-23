@@ -34,7 +34,12 @@ else
         test -s /usr/share/icons/hicolor/scalable/apps/starvpn.svg"
 fi
 docker run --rm -e DEBIAN_FRONTEND=noninteractive -v "$PWD:/repo:ro" -w /repo "$1" sh -ec "
-    ( $install ) > /tmp/log 2>&1 || { tail -40 /tmp/log; exit 1; }
+    # Package servers time out now and then.
+    for try in 1 2 3; do
+        if ( $install ) > /tmp/log 2>&1; then break; fi
+        test \$try != 3 || { tail -40 /tmp/log; exit 1; }
+        sleep 5
+    done
     command -v nmcli openssl ip
     ls /usr/lib/NetworkManager/VPN/nm-openvpn-service.name
     $more

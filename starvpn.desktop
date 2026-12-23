@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=StarVPN
-Comment=Unofficial StarVPN app
+Name=Unofficial StarVPN Client
+Comment=Connect to StarVPN
 Exec=starvpn-gui
 Icon=starvpn
 Categories=Network;

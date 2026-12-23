@@ -23,6 +23,7 @@ _loader = importlib.machinery.SourceFileLoader("starvpn", os.path.join(HERE, "st
 core = importlib.util.module_from_spec(importlib.util.spec_from_loader("starvpn", _loader))
 _loader.exec_module(core)
 
+TITLE = "Unofficial StarVPN Client"
 OPTIMAL = "op"
 WIDTH, HEIGHT = 400, 680
 AUTOSTART = os.path.join(os.path.dirname(os.path.dirname(core.STATE)), "autostart", "starvpn.desktop")
@@ -351,6 +352,7 @@ STYLE = string.Template("""
 #section { color: $dim; font-size: 12px; font-weight: 600; padding: 6px 10px 0 10px; }
 #error { color: $error; font-size: 13px; }
 #title { font-size: 16px; font-weight: 600; }
+#appname { color: white; font-size: 22px; font-weight: 700; }
 #count { background: #0075f3; color: white; border: none; border-radius: 6px; font-size: 12px; font-weight: 600; }
 #count:hover, #count:focus { background: #005fc8; }
 #badge { background: #ffb300; color: #202124; border-radius: 5px; padding: 2px 6px; font-size: 13px; }
@@ -577,7 +579,7 @@ class Window(QWidget):
         self.info, self.locations, self.geo, self.loaded_at = {}, [], {}, 0
         self.opened, self.trail = set(), []
         named(self, "root")
-        self.setWindowTitle("StarVPN")
+        self.setWindowTitle(TITLE)
         self.setFixedSize(WIDTH, HEIGHT)
         self.pages = QStackedWidget()
         layout = QVBoxLayout(self)
@@ -676,6 +678,8 @@ class Window(QWidget):
         column = QVBoxLayout(hero)
         column.setContentsMargins(8, 10, 8, 20)
         column.addLayout(top)
+        column.addSpacing(20)  # not a stretch, or it would move with the size of the bubble
+        column.addWidget(text(TITLE, "appname", align=Qt.AlignCenter))
         column.addStretch(1)
         column.addWidget(self.bubble, 0, Qt.AlignHCenter)
         column.addWidget(self.emblem, 0, Qt.AlignHCenter)
@@ -960,13 +964,13 @@ class Window(QWidget):
                  (lambda: core.api("/api/clients/link", email=email)), done)
 
     def sign_out(self):
-        if QMessageBox.question(self, "StarVPN", "Sign out of your StarVPN account on this computer?") \
+        if QMessageBox.question(self, TITLE, "Sign out of your StarVPN account on this computer?") \
                 != QMessageBox.Yes:
             return
 
         def done(result, error):
             if error:
-                QMessageBox(QMessageBox.Warning, "StarVPN", error, parent=self, textFormat=Qt.PlainText).exec()
+                QMessageBox(QMessageBox.Warning, TITLE, error, parent=self, textFormat=Qt.PlainText).exec()
             else:
                 save_setting("location", OPTIMAL)
                 self.vpn.turn_off()
@@ -1081,7 +1085,7 @@ def set_autostart(on):
     os.makedirs(os.path.dirname(AUTOSTART), exist_ok=True)
     program = os.environ.get("STARVPN_EXEC") or os.path.join(HERE, "starvpn-gui")  # the first in an AppImage
     with open(AUTOSTART, "w") as f:
-        f.write(f'[Desktop Entry]\nType=Application\nName=StarVPN\nIcon=starvpn\n'
+        f.write(f'[Desktop Entry]\nType=Application\nName={TITLE}\nIcon=starvpn\n'
                 f'Exec="{program}" --tray\n')
 
 
@@ -1099,7 +1103,7 @@ class Tray(QSystemTrayIcon):
         self.setContextMenu(self.menu)
         self.activated.connect(lambda why: self.show_window(why) if why != self.ActivationReason.Context else None)
         vpn.changed.connect(self.refresh)
-        vpn.notice.connect(lambda message: self.showMessage("StarVPN", message, self.icon()))
+        vpn.notice.connect(lambda message: self.showMessage(TITLE, message, self.icon()))
         self.refresh()
 
     def show_window(self, why=None):
@@ -1115,7 +1119,7 @@ class Tray(QSystemTrayIcon):
         if status != self.last:
             self.last = status
             self.setIcon(QIcon(shield(32, status)))
-        self.setToolTip(f"StarVPN: {status}")
+        self.setToolTip(f"{TITLE}: {status}")
         self.fill()
 
     def fill(self):
@@ -1133,7 +1137,7 @@ class Tray(QSystemTrayIcon):
         places.addSeparator()
         places.addAction("All locations…", self.show_places)
         self.menu.addSeparator()
-        self.menu.addAction("Open StarVPN", self.show_window)
+        self.menu.addAction("Open", self.show_window)
         self.menu.addAction("Quit", window.quit)
 
     def show_places(self):
@@ -1145,7 +1149,7 @@ class Tray(QSystemTrayIcon):
 def main():
     signal.signal(signal.SIGINT, signal.SIG_DFL)
     app = QApplication(sys.argv)
-    app.setApplicationName("StarVPN")
+    app.setApplicationName(TITLE)
     app.setDesktopFileName("starvpn")
     app.setStyle("Fusion")
     app.setWindowIcon(QIcon(shield(64)))
@@ -1192,7 +1196,7 @@ def main():
         if has_tray:
             if not setting("told_tray"):
                 save_setting("told_tray", True)
-                tray.showMessage("StarVPN", "StarVPN is still running in the tray.", tray.icon())
+                tray.showMessage(TITLE, "Still running in the tray.", tray.icon())
         else:
             window.quit()
     window.closed.connect(closed)

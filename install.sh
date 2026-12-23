@@ -7,4 +7,4 @@ mkdir -p "$HOME/.local/bin" "$data/applications" "$data/icons/hicolor/scalable/a
 ln -sf "$here/starvpn" "$here/starvpn-gui" "$HOME/.local/bin/"
 ln -sf "$here/starvpn.svg" "$data/icons/hicolor/scalable/apps/"
 sed "s|^Exec=.*|Exec=\"$here/starvpn-gui\"|" "$here/starvpn.desktop" > "$data/applications/starvpn.desktop"
-echo "Installed. Start StarVPN from your applications menu, or run starvpn-gui."
+echo "Installed. Start Unofficial StarVPN Client from your applications menu, or run starvpn-gui."
