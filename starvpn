@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Unofficial StarVPN client for Linux, on top of NetworkManager and OpenVPN."""
+import argparse, base64, json, os, platform, re, select, socket, subprocess, sys, tempfile, time
+import urllib.error, urllib.request, uuid
+
+STATE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "starvpn", "state.json")
+# Shipped in the official client (26.23.0). The key only obfuscates replies; TLS is what protects them.
+HOSTS = ["https://d3lgjbuk6x0p0h.cloudfront.net", "https://dtx4dg9xltpx0.cloudfront.net",
+         "https://9wm820efu8.execute-api.ap-south-1.amazonaws.com",
+         "https://yym59edjag.execute-api.eu-west-1.amazonaws.com"]
+KEY, IV = "d6c95cb45a3fe39609441687c54d555d", b"acIPC14TnUzed2Fr".hex()
+CON = "starvpn"
+IDLE = 120  # the server pings every 30 s and OpenVPN gives up after 90 s, so a quiet relay is an unused one
+
+
+# --- API ---
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"hash": uuid.uuid4().hex}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE), mode=0o700, exist_ok=True)
+    with open(os.open(STATE + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(state, f)
+    os.replace(STATE + ".new", STATE)
+
+
+def post(path, body, token=None):
+    headers = {"Content-Type": "application/json", "User-Agent": "starvpn-linux"}
+    if token:
+        headers["Authorization"] = base64.b64encode(token.encode()).decode()
+    for host in HOSTS:
+        try:
+            req = urllib.request.Request(host + path, json.dumps(body).encode(), headers)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.load(r)
+        except urllib.error.HTTPError:
+            raise
+        except OSError as e:
+            error = e
+    sys.exit(f"Could not reach StarVPN: {error}")
+
+
+def api(path, **body):
+    state = load_state()
+    body |= {"client_os": "Linux", "client_os_version": platform.release().split("-")[0], "client_hash": state["hash"],
+             "client_version": "26.23.0", "client_build": "5071", "client_app_id": "com.peach.app"}
+    for retry in (True, False):
+        try:
+            if "token" not in state:
+                state["token"] = post("/api/auth", body)["token"]
+                save_state(state)
+            reply = post(path, body, state["token"])
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and retry:
+                state.pop("token", None)
+                continue
+            sys.exit(f"StarVPN refused {path}: {e.code} {e.read().decode(errors='replace')[:200]}")
+    if isinstance(reply, dict) and reply.get("secured"):
+        reply = json.loads(subprocess.run(["openssl", "enc", "-d", "-aes-128-cbc", "-K", KEY, "-iv", IV], check=True,
+                                          input=base64.b64decode(reply["data"]), stdout=subprocess.PIPE).stdout)
+    return reply
+
+
+# --- Relay: StarVPN servers only answer OpenVPN packets scrambled with a per-session key ---
+
+def scrambler(key):
+    """Tunnelblick's "obfuscate" XOR scheme, with send and receive the other way round."""
+    mask, pos = (key * (65536 // len(key) + 1))[:65536], bytes((i + 1) & 255 for i in range(65536))
+
+    def xor(a, b):
+        return (int.from_bytes(a) ^ int.from_bytes(b[:len(a)])).to_bytes(len(a))
+
+    def flip(d):  # reverse everything after the first byte
+        return d[:1] + d[:0:-1]
+
+    return (lambda d: xor(xor(flip(xor(d, pos)), pos), mask)), (lambda d: xor(flip(xor(xor(d, mask), pos)), pos))
+
+
+def frames(buf):
+    """Take the complete length-prefixed packets off the front of an OpenVPN TCP stream."""
+    while len(buf) >= 2 and len(buf) >= (end := 2 + int.from_bytes(buf[:2])):
+        yield bytes(buf[2:end])
+        del buf[:end]
+
+
+def pump(local, remote, enc, dec, tcp):
+    peer, bufs = None, {local: bytearray(), remote: bytearray()}
+    while ready := select.select([local, remote], [], [], IDLE)[0]:
+        for src in ready:
+            dst, convert = (remote, enc) if src is local else (local, dec)
+            if tcp:
+                data = src.recv(65536)
+                if not data:
+                    return
+                bufs[src] += data
+                dst.sendall(b"".join(len(p).to_bytes(2) + convert(p) for p in frames(bufs[src])))
+                continue
+            try:
+                if src is local:
+                    data, peer = local.recvfrom(65536)
+                    remote.send(enc(data))
+                else:
+                    local.sendto(dec(remote.recv(65536)), peer)
+            except OSError:
+                pass  # like any lost datagram; OpenVPN resends
+
+
+def relay():
+    cfg = json.loads(sys.stdin.readline())
+    enc, dec = scrambler(cfg["secret"].encode())
+    tcp = cfg["proto"] == "tcp"
+    kind = socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM
+    listener = socket.socket(socket.AF_INET, kind)
+    listener.bind(("127.0.0.1", 0))
+    listener.settimeout(IDLE)
+    if tcp:
+        listener.listen()
+    print(listener.getsockname()[1], flush=True)
+    while True:
+        local = listener.accept()[0] if tcp else listener
+        with socket.socket(socket.AF_INET, kind) as remote:
+            remote.settimeout(15)
+            try:
+                remote.connect((cfg["addr"], cfg["port"]))
+                pump(local, remote, enc, dec, tcp)
+            except OSError:
+                pass  # OpenVPN sees the closed connection and retries
+        if not tcp:
+            return
+        local.close()
+
+
+# --- NetworkManager ---
+
+def nmcli(*args, **kw):
+    # C locale, because the output is checked below
+    return subprocess.run(["nmcli", *args], capture_output=True, text=True, env=os.environ | {"LC_ALL": "C.UTF-8"}, **kw)
+
+
+def is_up():
+    return nmcli("-g", "GENERAL.STATE", "connection", "show", CON).stdout.strip() == "activated"
+
+
+def disconnect():
+    was_up = is_up()
+    nmcli("connection", "down", CON)  # unlike delete, waits until the routes are back to normal
+    nmcli("connection", "delete", CON)
+    state = load_state()
+    if route := state.pop("route", None):
+        nmcli("device", "modify", route[0], "-ipv4.routes", route[1])
+        save_state(state)
+    return was_up
+
+
+def keep_outside_tunnel(addr):
+    """Route the relay's own traffic over the physical link. Returns None, or why it failed.
+
+    Not SO_BINDTODEVICE: it cuts the relay off where a local proxy such as AdGuard redirects outgoing traffic.
+    """
+    r = subprocess.run(["ip", "-j", "route", "get", addr], capture_output=True, text=True)
+    if r.returncode:
+        return r.stderr.strip()
+    via = json.loads(r.stdout)[0]
+    route = [via["dev"], f"{addr}/32 {via.get('gateway', '')}".strip()]
+    save_state(load_state() | {"route": route})
+    r = nmcli("device", "modify", route[0], "+ipv4.routes", route[1])
+    return r.stderr.strip() if r.returncode else None
+
+
+def dial(server, addr, proto):
+    """Bring up one server. Returns None, or why it failed."""
+    if error := keep_outside_tunnel(addr):
+        return error
+    cfg = {"addr": addr, "port": int(server["port"]), "proto": proto, "secret": server["secret"]}
+    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_relay"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    proc.stdin.write(json.dumps(cfg) + "\n")
+    proc.stdin.close()
+    port = int(proc.stdout.readline())
+    profile = re.sub(r"(?m)^remote .*$", f"remote 127.0.0.1 {port} {proto}", server["config"]["profile"])
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, CON + ".ovpn")
+        with open(path, "w") as f:
+            f.write(profile)
+        r = nmcli("connection", "import", "--temporary", "type", "openvpn", "file", path)
+    if r.returncode:
+        proc.terminate()
+        disconnect()
+        return r.stderr.strip()
+    # Through stdin, because arguments are visible to every user of the machine.
+    # The servers have no IPv6, so it is made unreachable rather than left to leak around the tunnel.
+    r = nmcli("connection", "edit", CON, input=f"""\
+set connection.autoconnect no
+set vpn.data {nmcli("-g", "vpn.data", "connection", "show", CON).stdout.strip().replace(chr(92) + ":", ":")}, \
+username = {server["uname"]}, password-flags = 0, remote-cert-tls = server, \
+data-ciphers = AES-256-GCM:AES-128-GCM:AES-128-CBC, data-ciphers-fallback = AES-128-CBC
+set vpn.secrets password = {server["passwd"]}
+set ipv4.dns-priority -50
+set ipv6.method manual
+set ipv6.addresses fd53:7461:7276::2/128
+set ipv6.routes ::/1 type=unreachable, 8000::/1 type=unreachable
+save temporary
+quit
+""")
+    if "Error" not in r.stdout + r.stderr:
+        r = nmcli("--wait", str(server.get("timeout") or 30), "connection", "up", CON)
+        if r.returncode == 0:
+            return None
+    disconnect()
+    proc.terminate()
+    return (r.stderr or r.stdout).strip()
+
+
+# --- Commands ---
+
+def is_premium(info):
+    plan = info.get("plan") or {}
+    return plan.get("name") == "premium" and not 0 < plan.get("expiration_time", 0) <= time.time()
+
+
+def cmd_login(args):
+    api("/api/clients/link", email=args.email)
+    api("/api/clients/confirm", code=input(f"Code sent to {args.email}: ").strip())
+    cmd_status(args)
+
+
+def cmd_logout(args):
+    api("/api/clients/unlink")
+    print("Logged out")
+
+
+def cmd_status(args):
+    info = api("/api/clients/info")
+    print("VPN:    ", "connected" if is_up() else "disconnected")
+    print("IP:     ", info["ip"])
+    print("Account:", info["email"] if info["linked"] else "not logged in")
+    expires = (info.get("plan") or {}).get("expiration_time")
+    print("Plan:   ", "premium" if is_premium(info) else "free",
+          time.strftime("(until %Y-%m-%d)", time.localtime(expires)) if expires else "")
+    limit = (info.get("entitlements") or {}).get("bandwidth") or {}
+    if limit.get("metered"):
+        print(f"Data:    {limit['used'] / 2**20:.0f} of {limit['limit'] / 2**20:.0f} MiB used")
+
+
+def cmd_locations(args):
+    for loc in api("/api/configurations/app")["locations"]:
+        print(f"{loc['code']:8} {loc['name']}")
+
+
+def cmd_connect(args):
+    codes = [loc["code"] for loc in api("/api/configurations/app")["locations"]]
+    location = args.location or codes[0]
+    if location not in codes:
+        sys.exit(f"Unknown location '{location}'. See: starvpn locations")
+    if location != codes[0] and not is_premium(api("/api/clients/info")):
+        sys.exit(f"Only '{codes[0]}' is available on the free plan. Log in first: starvpn login EMAIL")
+    proto = "tcp" if args.tcp else "udp"
+    servers = api("/api/configurations/vpn", location=location, protocol="ovpn_" + proto)["servers"]
+    disconnect()
+    for server in servers:
+        for addr in server["addresses"]:
+            print(f"Connecting to {location} ({addr}, {proto})...", flush=True)
+            error = dial(server, addr, proto)
+            if not error:
+                print("Connected")
+                return
+            print(" ", error, file=sys.stderr)
+    sys.exit("Could not connect" + ("" if args.tcp else ". If this network blocks UDP, try --tcp"))
+
+
+def cmd_disconnect(args):
+    print("Disconnected" if disconnect() else "Not connected")
+
+
+def main():
+    if sys.argv[1:] == ["_relay"]:
+        return relay()
+    parser = argparse.ArgumentParser(prog="starvpn", description=__doc__)
+    sub = parser.add_subparsers(required=True, metavar="COMMAND")
+    for func, text in ((cmd_login, "log in with the code StarVPN emails you"), (cmd_logout, "unlink this device"),
+                       (cmd_status, "show connection and account"), (cmd_locations, "list locations"),
+                       (cmd_connect, "connect to a location"), (cmd_disconnect, "disconnect")):
+        p = sub.add_parser(func.__name__[4:], help=text)
+        p.set_defaults(func=func)
+        if func is cmd_login:
+            p.add_argument("email")
+        if func is cmd_connect:
+            p.add_argument("location", nargs="?", help="code from 'starvpn locations' (default: optimal)")
+            p.add_argument("--tcp", action="store_true", help="use TCP port 443, for networks that block UDP")
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
